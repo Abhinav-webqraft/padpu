@@ -9,8 +9,8 @@ import Footer from './components/layout/Footer';
 import BottomNav from './components/layout/BottomNav';
 import CartDrawer from './components/cart/CartDrawer';
 import AdminSidebar from './components/admin/AdminSidebar';
+import HomePage from './pages/HomePage';
 
-const HomePage = lazy(() => import('./pages/HomePage'));
 const ShopPage = lazy(() => import('./pages/ShopPage'));
 const ProductDetailPage = lazy(() => import('./pages/ProductDetailPage'));
 const AboutPage = lazy(() => import('./pages/AboutPage'));

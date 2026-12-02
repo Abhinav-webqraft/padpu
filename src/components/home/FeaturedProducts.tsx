@@ -2,11 +2,9 @@ import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight } from "lucide-react";
 import ProductCard from "../shop/ProductCard";
-import { useCart } from "../../context/CartContext";
 import { motion } from "framer-motion";
 
 export default function FeaturedProducts() {
-  const { addItem, openCart } = useCart();
   const [featured, setFeatured] = useState<any[]>([]);
 
   useEffect(() => {
@@ -72,13 +70,7 @@ export default function FeaturedProducts() {
               viewport={{ once: true, margin: "-50px" }}
               transition={{ duration: 0.5, delay: idx * 0.1 }}
             >
-              <ProductCard
-                product={product}
-                onAddToCart={() => {
-                  addItem(product, product.weightOptions[0]);
-                  openCart();
-                }}
-              />
+              <ProductCard product={product} />
             </motion.div>
           ))}
         </div>

@@ -1,7 +1,7 @@
 import { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, ShieldCheck, Truck, ChevronDown } from 'lucide-react';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import { hasHeroPlayed, markHeroPlayed } from '../../utils/heroSession';
 
 const TOTAL_FRAMES = 84;
@@ -9,6 +9,14 @@ const ALL_FRAMES = Array.from({ length: TOTAL_FRAMES }, (_, i) => {
   const num = i.toString().padStart(6, '0');
   return `/hero_frames/frame_${num}.jpeg?q=100`;
 });
+
+// Phase 1: First 10 opening frames + 6 full-HD keyframes across the timeline (16 frames total).
+// Unlocks the home page ~5x faster while remaining 68 frames stream silently in the background.
+const PRIORITY_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 32, 44, 56, 68, 83];
+const PRIORITY_SET = new Set(PRIORITY_INDICES);
+const BACKGROUND_INDICES = Array.from({ length: TOTAL_FRAMES }, (_, i) => i).filter(
+  (i) => !PRIORITY_SET.has(i)
+);
 
 const FINAL_FRAME_SRC = '/hero_frames/hf_20260805_115143_13cba17d-6486-4236-ae55-b873597462a5.jpg';
 
@@ -81,15 +89,25 @@ export default function HeroSection() {
     const ctx = ctxRef.current;
     if (!ctx) return;
 
-    // Pick exact frame (or nearest decoded frame if fallback kicked in)
+    // Pick exact frame (or nearest decoded frame if Phase 2 is still streaming it)
+    let resolvedIdx = idx;
     let src = framesRef.current[idx];
     if (!src) {
       for (let d = 1; d < TOTAL_FRAMES; d++) {
-        if (idx - d >= 0 && framesRef.current[idx - d]) { src = framesRef.current[idx - d]; break; }
-        if (idx + d < TOTAL_FRAMES && framesRef.current[idx + d]) { src = framesRef.current[idx + d]; break; }
+        if (idx - d >= 0 && framesRef.current[idx - d]) {
+          src = framesRef.current[idx - d];
+          resolvedIdx = idx - d;
+          break;
+        }
+        if (idx + d < TOTAL_FRAMES && framesRef.current[idx + d]) {
+          src = framesRef.current[idx + d];
+          resolvedIdx = idx + d;
+          break;
+        }
       }
     }
     if (!src) return;
+    if (!force && resolvedIdx === drawnIndexRef.current) return;
 
     const { w, h, dpr } = syncCanvas(canvas);
     const { sw, sh } = getSourceSize(src);
@@ -112,7 +130,7 @@ export default function HeroSection() {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(src, ox, oy, dw, dh);
-    drawnIndexRef.current = idx;
+    drawnIndexRef.current = resolvedIdx;
   }, [syncCanvas]);
 
   // ── Seamless zero-jump track collapse after final frame locks ──────
@@ -182,31 +200,24 @@ export default function HeroSection() {
     rafIdRef.current = requestAnimationFrame(tick);
   }, [drawDiscreteFrame]);
 
-  // ── Preload ALL 84 frames at full native 1920x1080 resolution + final image ──
+  // ── Two-phase full-HD preload: fast 16-frame unlock + silent background fill ──
   useEffect(() => {
     if (alreadyPlayed) return;
     let cancelled = false;
 
-    // Pre-decode final high-res frame too so the lock crossfade has 0ms delay
-    const finalImg = new Image();
-    finalImg.decoding = 'async';
-    finalImg.src = FINAL_FRAME_SRC;
-    finalImg.decode?.().catch(() => {});
+    const CONCURRENCY = 6; // Matches browser HTTP/1.1 per-origin connection limit without queue thrashing
 
-    let completed = 0;
-    let nextIdx = 0;
-    const CONCURRENCY = 12;
-
-    const loadOne = async (index: number) => {
+    const loadOne = async (index: number, isPriority: boolean) => {
+      if (cancelled || animDoneRef.current || framesRef.current[index]) return;
       try {
-        const res = await fetch(ALL_FRAMES[index]);
+        const res = await fetch(ALL_FRAMES[index], { cache: 'force-cache' });
         if (!res.ok) throw new Error('Frame fetch failed');
         const blob = await res.blob();
-        if (cancelled) return;
+        if (cancelled || animDoneRef.current) return;
 
         let bitmap: FrameSource;
         if (typeof createImageBitmap === 'function') {
-          // Full native 1920x1080 bitmap (no pre-downscaling so portrait & Retina screens stay razor-sharp)
+          // Full native 1920x1080 bitmap (zero downscaling so Retina & portrait screens stay razor-sharp)
           bitmap = await createImageBitmap(blob);
         } else {
           const img = new Image();
@@ -215,7 +226,7 @@ export default function HeroSection() {
           bitmap = img;
         }
 
-        if (cancelled) {
+        if (cancelled || animDoneRef.current) {
           if ('close' in bitmap) bitmap.close();
           return;
         }
@@ -223,31 +234,59 @@ export default function HeroSection() {
         framesRef.current[index] = bitmap;
         if (index === 0) {
           drawDiscreteFrame(0, true);
+        } else if (!isPriority && Math.round(currentRef.current) === index) {
+          drawDiscreteFrame(index, true);
         }
       } catch {
         // Ignore individual frame error; nearest-frame fallback covers it
-      } finally {
-        if (!cancelled) {
-          completed += 1;
-          setLoadProgress(Math.round((completed / TOTAL_FRAMES) * 100));
-          if (completed >= TOTAL_FRAMES) {
-            drawDiscreteFrame(0, true);
-            setIsLoaded(true);
+      }
+    };
+
+    const run = async () => {
+      // Phase 1: Priority opening frames + full-track keyframes (unlocks loading bar ~5x faster)
+      let pCursor = 0;
+      let priorityDone = 0;
+      const totalPriority = PRIORITY_INDICES.length;
+
+      const phase1Worker = async () => {
+        while (!cancelled && !animDoneRef.current && pCursor < totalPriority) {
+          const idx = PRIORITY_INDICES[pCursor++];
+          await loadOne(idx, true);
+          if (!cancelled) {
+            priorityDone += 1;
+            setLoadProgress(Math.round((priorityDone / totalPriority) * 100));
           }
         }
-      }
+      };
+
+      await Promise.all(Array.from({ length: CONCURRENCY }, phase1Worker));
+      if (cancelled) return;
+
+      drawDiscreteFrame(0, true);
+      setLoadProgress(100);
+      setIsLoaded(true);
+
+      // Pre-decode final high-res homestead frame right after unlock so crossfade has 0ms delay
+      const finalImg = new Image();
+      finalImg.decoding = 'async';
+      finalImg.src = FINAL_FRAME_SRC;
+      finalImg.decode?.().catch(() => {});
+
+      // Phase 2: Stream remaining intermediate frames silently in ascending order while user views/scrolls
+      let bgCursor = 0;
+      const totalBg = BACKGROUND_INDICES.length;
+
+      const phase2Worker = async () => {
+        while (!cancelled && !animDoneRef.current && bgCursor < totalBg) {
+          const idx = BACKGROUND_INDICES[bgCursor++];
+          await loadOne(idx, false);
+        }
+      };
+
+      await Promise.all(Array.from({ length: CONCURRENCY }, phase2Worker));
     };
 
-    const worker = async () => {
-      while (!cancelled && nextIdx < TOTAL_FRAMES) {
-        const idx = nextIdx++;
-        await loadOne(idx);
-      }
-    };
-
-    for (let w = 0; w < CONCURRENCY; w++) {
-      worker();
-    }
+    run();
 
     return () => {
       cancelled = true;
@@ -321,32 +360,41 @@ export default function HeroSection() {
 
   return (
     <>
-      {!isLoaded && (
-        <div className='fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#0b1109]'>
+      <AnimatePresence>
+        {!isLoaded && (
           <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            className='flex flex-col items-center gap-5'
+            key='hero-loader'
+            initial={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.25, ease: 'easeOut' }}
+            className='fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#0b1109]'
           >
-            <img
-              src='/logo.png'
-              alt='Padpu Farms'
-              className='h-16 w-auto object-contain drop-shadow-lg'
-            />
-            <div className='w-60 h-1.5 bg-white/10 rounded-full overflow-hidden'>
-              <motion.div
-                className='h-full amber-gradient rounded-full'
-                initial={{ width: 0 }}
-                animate={{ width: `${loadProgress}%` }}
-                transition={{ duration: 0.15 }}
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2 }}
+              className='flex flex-col items-center gap-5'
+            >
+              <img
+                src='/logo.png'
+                alt='Padpu Farms'
+                className='h-16 w-auto object-contain drop-shadow-lg'
               />
-            </div>
-            <p className='text-amber-200/70 text-xs font-medium tracking-widest uppercase font-sans'>
-              Loading experience... {loadProgress}%
-            </p>
+              <div className='w-60 h-1.5 bg-white/10 rounded-full overflow-hidden'>
+                <motion.div
+                  className='h-full amber-gradient rounded-full'
+                  initial={{ width: 0 }}
+                  animate={{ width: `${loadProgress}%` }}
+                  transition={{ duration: 0.1 }}
+                />
+              </div>
+              <p className='text-amber-200/70 text-xs font-medium tracking-widest uppercase font-sans'>
+                Loading experience... {loadProgress}%
+              </p>
+            </motion.div>
           </motion.div>
-        </div>
-      )}
+        )}
+      </AnimatePresence>
 
       <div
         ref={trackRef}
